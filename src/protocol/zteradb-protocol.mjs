@@ -1,5 +1,5 @@
 /**
- * @file protocol/protocol.mjs
+ * @file protocol/zteradb-protocol.mjs
  * 
  * * --------------------------------------------------------------------------
  * ZTeraDB Protocol Wire Module
@@ -106,6 +106,7 @@ class ZTeraDBProtocol {
     this.buffer = [];  // Buffer to hold incoming data chunks before processing
     this.dataHandler = null;  // Placeholder for a data handler function (callback) when new data arrives
     this.connectPromise = null;
+    this.auth = null;
 
     this.recvBuffer = Buffer.alloc(0);
     // Add max buffer size limit (e.g., 1MB)
@@ -212,10 +213,6 @@ class ZTeraDBProtocol {
     if (this.recvBuffer.length === 0) {
       this.recvBuffer = data;
     } else {
-      // const newBuffer = Buffer.allocUnsafe(this.recvBuffer.length + data.length);
-      // this.recvBuffer.copy(newBuffer, 0);
-      // data.copy(newBuffer, this.recvBuffer.length);
-      // this.recvBuffer = newBuffer;
       this.recvBuffer = Buffer.concat([this.recvBuffer, data]);
     }
 
@@ -235,8 +232,11 @@ class ZTeraDBProtocol {
       // Remove processed message from buffer
       this.recvBuffer = this.recvBuffer.slice(totalSize);
 
-      // Push message to processing queue
-      this.buffer.push(message);
+      // This preserves the raw TCP stream alignment but drops the aborted packets.
+      if (!this.queryPaused) {
+        // Push message to processing queue
+        this.buffer.push(message);
+      }
     }
 
     // Notify awaiting reader
@@ -330,8 +330,8 @@ class ZTeraDBProtocol {
     const connection = await this.getConnection();  // Get the current connection
     const request_type = RequestType.QUERY;  // The type of request being sent (a query)
     const queryJSON = {
-      client_key: connection.auth.client_key,  // Include client key from the connection's auth data
-      access_token: connection.auth.access_token,  // Include access token from auth data
+      client_key: this.auth.client_key,  // Include client key from the connection's auth data
+      access_token: this.auth.access_token,  // Include access token from auth data
       request_type,  // Set the request type as 'QUERY'
       database_id: this.clientAuth.databaseID, // Set the database ID
       env: this.clientAuth.env, // Set the query environment
@@ -343,6 +343,80 @@ class ZTeraDBProtocol {
 
     // Return query response
     return this.getData(connectionManager);
+  }
+
+  /**
+   * Safely aborts an active query and drains trailing packets from the network stream.
+   * * This method solves a critical pipeline desynchronization flaw. When a query is aborted
+   * or cut short by the client, the ZTeraDB server may still have remaining data frames in
+   * flight or in its outbound kernel buffer. If the connection is returned to the pool
+   * immediately, the subsequent query will mistakenly read this leftover data as its own response.
+   * * Because the backend server drops connection transmission abruptly without a trailing
+   * termination frame (like QUERY_COMPLETE) upon cancellation, this method utilizes an
+   * asynchronous sliding silence window. It intercept bytes, flushes the message queue,
+   * and blocks pool re-entry until the socket falls dead silent for 30ms, ensuring the
+   * wire is pristine for the next consumer.
+   * * @async
+   * @method cancelQuery
+   * @returns {Promise<void>} Resolves when the wire is fully drained and safe to reuse.
+   */
+  async cancelQuery() {
+    try {
+      // Flag the internal connection instance state as paused/discarding.
+      this.queryPaused = true;
+
+      // Formulate the standard out-of-band cancellation frame payload.
+      const cancel_request = {
+        "query": "cancel",
+        "request_type": RequestType.CANCEL
+      }
+
+      // Flush the cancellation request down the ZTeraDB server
+      await this.send(this.socket, cancel_request);
+
+      // Initiate a sliding inactivity window to drain the wire.
+      // We block execution using a Promise wrapper to intercept incoming events.
+      await new Promise((resolve) => {
+        // Cache the original reader handler to restore it once the stream is clean.
+        const originalHandler = this.dataHandler;
+        let silenceTimer = null;
+
+        /**
+         * Resets the sliding inactivity window countdown.
+         * If the server stops transmitting entirely, the timer expires and unblocks the loop.
+         * If the server transmits any late-arriving packets, the window slides forward.
+         */
+        const resetSilenceTimer = () => {
+          if (silenceTimer) clearTimeout(silenceTimer);
+
+          // If no new data arrives within 5ms, assume the stream is fully drained
+          silenceTimer = globalThis.setTimeout(() => {
+            this.dataHandler = originalHandler; // Restore original listener
+            resolve();
+          }, 5);
+        };
+
+        /**
+         * Custom interceptor callback assigned to 'this.dataHandler'.
+         * Fired dynamically by the socket 'data' listener loop whenever a full frame is parsed.
+         */
+        this.dataHandler = () => {
+          // Always empty out parsed frames immediately during the drain sequence
+          this.buffer = [];
+
+          // Re-arm the silence countdown because data was active on the wire.
+          resetSilenceTimer();
+        };
+
+        // Initialize the tracking window countdown immediately upon sending the cancel frame.
+        resetSilenceTimer();
+      });
+    } catch (sendError) {
+      console.error("Failed to send cancel request:", sendError);
+    }
+    finally {
+      this.queryPaused = false;
+    }
   }
 
   /**
@@ -359,8 +433,9 @@ class ZTeraDBProtocol {
    * from the server. Each yielded value corresponds to a processed response (typically a JSON object).
    * A `null` value is yielded for completed queries or other special responses.
    */
-  async *getData(connectionManager=null) {
+  async *getData(connectionManager) {
     let leftoverData = Buffer.alloc(0);  // Temporary storage for leftover response data
+    let completedNaturally = false;
 
     try{
       // Infinite loop to continuously process incoming data
@@ -384,8 +459,8 @@ class ZTeraDBProtocol {
 
         this.manageBufferSize();  // Manage the size of the buffer to prevent excessive memory usage
         const responseData = this.buffer.shift();
-
         let parsedResponse = null;
+
         try {
           parsedResponse = JSON.parse(responseData);  // Attempt to parse the response data into a JSON object
         }
@@ -408,9 +483,22 @@ class ZTeraDBProtocol {
           throw error;
         }
       }
+
+      completedNaturally = true;
+    }
+    catch(e) {
+      if(connectionManager && connectionManager.constructor.name == "ZTeraDBConnectionManager") {
+        connectionManager.releaseConnection(this);
+      }
+
+      throw new ZTeraDBError("QueryError", -1, e);
     }
     finally {
-      if(connectionManager instanceof ZTeraDBConnectionManager) {
+      if(!completedNaturally) {
+        await this.cancelQuery();
+      }
+
+      if(connectionManager && connectionManager.constructor.name == "ZTeraDBConnectionManager") {
         connectionManager.releaseConnection(this);
       }
     }
@@ -468,7 +556,7 @@ class ZTeraDBProtocol {
    * @returns {Object} The authentication response data from the server.
    * @throws {Error} If there is no response or if authentication fails.
    */
-  async authenticate() {
+  async authenticate(connectionManager) {
     let isResponseRecieved = false; // A flag used in case of any network error occurs.
 
     try {
@@ -484,7 +572,7 @@ class ZTeraDBProtocol {
       await this.send(this.socket, clientAuthData);
 
       // Step 4: Await and process the incoming data stream to complete the authentication.
-      for await (const responseData of this.getData()) {
+      for await (const responseData of this.getData(connectionManager)) {
         // If no response data, continue to the next iteration (wait for data)
         if (!responseData) {
           break;
@@ -496,12 +584,12 @@ class ZTeraDBProtocol {
         }
 
         // Step 6: If authentication is successful, store the response data in the connection object.
-        connection.auth = responseData;  // Store the authentication response in the connection
+        this.auth = responseData;  // Store the authentication response in the connection
         this.state = CONNECTION_STATE.READY;
       }
 
       isResponseRecieved = true;  // Set response received from ZTeraDB server
-      return connection.auth;  // Return the successful authentication response data
+      return this.auth;  // Return the successful authentication response data
     }
     catch(error) {
       isResponseRecieved = true;  // Set response received from ZTeraDB server

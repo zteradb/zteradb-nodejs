@@ -106,7 +106,7 @@ class ZTeraDBConnectionManager {
     const connection = new ZTeraDBProtocol(this.host, this.port, this.ZTeraDBConfig, clientAuth);
 
     // Trigger explicit SHA256 authorization phase across the network pipe
-    const serverAuth = await connection.authenticate();
+    const serverAuth = await connection.authenticate(this);
     if (serverAuth && serverAuth.access_token) {
       return connection;
     }

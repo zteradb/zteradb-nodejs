@@ -146,7 +146,6 @@ class ZTeraDBClientAuth {
    * //   client_key: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
    * //   nonce: 'de305d54-75b4-431b-adb2-eb6b9e546014',
    * //   timestamp: 1716751200,
-   * //   database_id: undefined,
    * //   signature: 'a571e2b...',
    * //   request_type: 1,
    * //   env: undefined,
@@ -161,7 +160,6 @@ class ZTeraDBClientAuth {
       client_key: this.clientKey,                // Include ULID client key in the request
       nonce: this.nonce,                         // Include the generated nonce
       timestamp: this.timestamp,                 // Include timestamp in the request
-      database_id: this.databaseID,               // Include the database name
       signature: this.generateSignature(),       // Include the generated request token
       request_type: RequestType.CONNECT,         // Specify the request type (CONNECT request)
       env: this.env,                             // The target database environment

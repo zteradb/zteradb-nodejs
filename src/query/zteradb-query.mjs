@@ -72,10 +72,10 @@ import FilterTypes from "@zteradb/client/constants/zteradb-filter-types";
 
 // Enumeration for different query types (INSERT, SELECT, UPDATE, DELETE)
 export const QueryType = Object.freeze({
-  INSERT: 0X1,  // Insert operation
-  SELECT: 0X2,  // Select operation
-  UPDATE: 0X3,  // Update operation
-  DELETE: 0X4,  // Delete operation
+  INSERT: 0X0001,  // Insert operation
+  SELECT: 0X0002,  // Select operation
+  UPDATE: 0X0003,  // Update operation
+  DELETE: 0X0004,  // Delete operation
 });
 
 // Enumeration for sorting order (ascending and descending)

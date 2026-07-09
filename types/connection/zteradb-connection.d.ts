@@ -36,7 +36,7 @@
  */
 
 import ZTeraDBQuery from "@zteradb/client/query";
-import ZTeraDBProtocol from "@zteradb/client/protocol/zteradb-protocol.mjs";
+import ZTeraDBProtocol from "@zteradb/client/protocol/zteradb-protocol";
 
 /**
  * Interface detailing explicit initialization parameters and credential sets.

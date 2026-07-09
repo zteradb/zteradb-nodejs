@@ -48,7 +48,7 @@ import ResponseType from '@zteradb/client/constants/zteradb-response-types';
 import { ZTeraDBError } from '@zteradb/client/helper/zteradb-exception';
 import ZTeraDBQuery from '@zteradb/client/query';
 import ZTeraDBClientAuth from '@zteradb/client/auth/client-auth';
-import ZTeraDBProtocol from '@zteradb/client/protocol/zteradb-protocol.mjs';
+import ZTeraDBProtocol from '@zteradb/client/protocol/zteradb-protocol';
 
 
 /**
@@ -106,7 +106,7 @@ class ZTeraDBConnectionManager {
     const connection = new ZTeraDBProtocol(this.host, this.port, this.ZTeraDBConfig, clientAuth);
 
     // Trigger explicit SHA256 authorization phase across the network pipe
-    const serverAuth = await connection.authenticate();
+    const serverAuth = await connection.authenticate(this);
     if (serverAuth && serverAuth.access_token) {
       return connection;
     }
